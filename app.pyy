@@ -1,0 +1,326 @@
+
+import os
+import sqlite3
+import requests
+from flask import Flask, request, abort
+
+app = Flask(__name__)
+
+TOKEN = os.environ["BOT_TOKEN"]
+SECRET = os.environ["WEBHOOK_SECRET"]
+CHANNEL = os.environ.get("CHANNEL_ID", "@gang_ghani_ir")
+ADMIN_ID = int(os.environ.get("ADMIN_ID", "0"))
+API = f"https://api.telegram.org/bot{TOKEN}"
+DB = "world_war.db"
+
+COUNTRIES = {
+    "usa": ("🇺🇸 آمریکا", True),
+    "uk": ("🇬🇧 بریتانیا", True),
+    "france": ("🇫🇷 فرانسه", True),
+    "germany": ("🇩🇪 آلمان", True),
+    "ussr": ("🇷🇺 شوروی", True),
+    "iran": ("🇮🇷 ایران", False),
+    "china": ("🇨🇳 چین", True),
+    "japan": ("🇯🇵 ژاپن", True),
+    "italy": ("🇮🇹 ایتالیا", True),
+    "turkey": ("🇹🇷 ترکیه", True),
+    "india": ("🇮🇳 هند", True),
+    "brazil": ("🇧🇷 برزیل", True),
+}
+
+def api(method, data):
+    r = requests.post(
+        f"{API}/{method}", json=data, timeout=20
+    )
+    r.raise_for_status()
+    return r.json()
+
+def db_init():
+    with sqlite3.connect(DB) as con:
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS players (
+                user_id INTEGER PRIMARY KEY,
+                leader TEXT NOT NULL,
+                country TEXT UNIQUE NOT NULL,
+                treasury INTEGER NOT NULL DEFAULT 500000000
+            )
+        """)
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS pending (
+                user_id INTEGER PRIMARY KEY,
+                action TEXT NOT NULL,
+                country TEXT
+            )
+        """)
+
+def send(chat_id, text, keyboard=None):
+    data = {"chat_id": chat_id, "text": text}
+    if keyboard:
+        data["reply_markup"] = keyboard
+    api("sendMessage", data)
+
+def main_menu():
+    return {"inline_keyboard": [
+        [
+            {"text": "🏦 بانک مرکزی", "callback_data": "bank"},
+            {"text": "🏗️ ساخت‌وساز", "callback_data": "build"}
+        ],
+        [
+            {"text": "⚔️ تجهیزات نظامی", "callback_data": "military"},
+            {"text": "📜 بیانیه", "callback_data": "statement"}
+        ],
+        [
+            {"text": "🗡️ جنگ", "callback_data": "war"},
+            {"text": "🏆 رتبه‌بندی", "callback_data": "ranking"}
+        ],
+        [
+            {"text": "💼 درآمد شخصی", "callback_data": "income"},
+            {"text": "🤝 دیپلماسی", "callback_data": "diplomacy"}
+        ],
+        [
+            {"text": "🔄 به‌روزرسانی منو", "callback_data": "menu"}
+        ]
+    ]}
+
+def country_menu():
+    rows = []
+    items = list(COUNTRIES.items())
+    for i in range(0, len(items), 2):
+        row = []
+        for code, info in items[i:i + 2]:
+            row.append({
+                "text": info[0],
+                "callback_data": "country:" + code
+            })
+        rows.append(row)
+    rows.append([{
+        "text": "🔙 بازگشت",
+        "callback_data": "welcome"
+    }])
+    return {"inline_keyboard": rows}
+
+def show_menu(chat_id, user_id):
+    with sqlite3.connect(DB) as con:
+        p = con.execute(
+            "SELECT leader, country, treasury FROM players "
+            "WHERE user_id=?", (user_id,)
+        ).fetchone()
+
+    if not p:
+        send(chat_id, "اول کشور خودت را انتخاب کن.", {
+            "inline_keyboard": [[
+                {"text": "🏳️ انتخاب کشور",
+                 "callback_data": "countries"}
+            ]]
+        })
+        return
+
+    country = COUNTRIES[p[1]][0]
+    send(
+        chat_id,
+        f"🌍 جهان جنگ جهانی\n\n"
+        f"🏳️ کشور: {country}\n"
+        f"👑 رهبر: {p[0]}\n"
+        f"💰 خزانه: {p[2]:,} تومان",
+        main_menu()
+    )
+
+@app.get("/")
+def home():
+    return "World War Bot is running!"
+
+@app.post("/webhook/<secret>")
+def webhook(secret):
+    if secret != SECRET:
+        abort(403)
+
+    update = request.get_json(silent=True) or {}
+
+    if "message" in update:
+        msg = update["message"]
+        user_id = msg["from"]["id"]
+        chat_id = msg["chat"]["id"]
+        text = msg.get("text", "").strip()
+
+        if text in ("/start", "/menu"):
+            with sqlite3.connect(DB) as con:
+                exists = con.execute(
+                    "SELECT 1 FROM players WHERE user_id=?",
+                    (user_id,)
+                ).fetchone()
+
+            if exists:
+                show_menu(chat_id, user_id)
+            else:
+                send(chat_id,
+                    "🌍 به جهان جنگ جهانی خوش آمدی!\n"
+                    "برای شروع، کشور خودت را انتخاب کن.",
+                    {"inline_keyboard": [[
+                        {"text": "🏳️ انتخاب کشور",
+                         "callback_data": "countries"}
+                    ]]})
+            return {"ok": True}
+
+        with sqlite3.connect(DB) as con:
+            pending = con.execute(
+                "SELECT action, country FROM pending WHERE user_id=?",
+                (user_id,)
+            ).fetchone()
+
+        if not pending:
+            send(chat_id, "برای شروع /start را بزن.")
+            return {"ok": True}
+
+        action, country = pending
+
+        if action == "leader":
+            if not text or text.startswith("/"):
+                send(chat_id, "لطفاً یک نام معتبر برای رهبر بنویس.")
+                return {"ok": True}
+
+            with sqlite3.connect(DB) as con:
+                try:
+                    con.execute(
+                        "INSERT INTO players "
+                        "(user_id, leader, country, treasury) "
+                        "VALUES (?, ?, ?, 500000000)",
+                        (user_id, text[:50], country)
+                    )
+                    con.execute(
+                        "DELETE FROM pending WHERE user_id=?",
+                        (user_id,)
+                    )
+                except sqlite3.IntegrityError:
+                    con.execute(
+                        "DELETE FROM pending WHERE user_id=?",
+                        (user_id,)
+                    )
+                    send(chat_id, "این کشور قبلاً انتخاب شده است.")
+                    return {"ok": True}
+
+            send(chat_id, "✅ کشور و رهبر ثبت شدند!")
+            show_menu(chat_id, user_id)
+            return {"ok": True}
+
+        if action == "statement":
+            with sqlite3.connect(DB) as con:
+                p = con.execute(
+                    "SELECT leader, country FROM players "
+                    "WHERE user_id=?", (user_id,)
+                ).fetchone()
+
+            if not p:
+                send(chat_id, "ابتدا کشور انتخاب کن.")
+                return {"ok": True}
+
+            name = COUNTRIES[p[1]][0]
+            announcement = (
+                "📜 بیانیه رسمی کشور\n\n"
+                f"🏳️ کشور: {name}\n"
+                f"👑 رهبر: {p[0]}\n\n"
+                f"📝 {text}"
+            )
+            try:
+                api("sendMessage", {
+                    "chat_id": CHANNEL,
+                    "text": announcement
+                })
+                send(chat_id, "✅ بیانیه در کانال منتشر شد.")
+            except Exception:
+                send(chat_id,
+                     "❌ انتشار ناموفق بود. دسترسی ربات به کانال را بررسی کن.")
+
+            with sqlite3.connect(DB) as con:
+                con.execute(
+                    "DELETE FROM pending WHERE user_id=?", (user_id,)
+                )
+            show_menu(chat_id, user_id)
+            return {"ok": True}
+
+    elif "callback_query" in update:
+        q = update["callback_query"]
+        user_id = q["from"]["id"]
+        chat_id = q["message"]["chat"]["id"]
+        data = q.get("data", "")
+
+        api("answerCallbackQuery", {
+            "callback_query_id": q["id"]
+        })
+
+        if data == "welcome":
+            send(chat_id, "🌍 برای شروع، کشور خود را انتخاب کن.", {
+                "inline_keyboard": [[
+                    {"text": "🏳️ انتخاب کشور",
+                     "callback_data": "countries"}
+                ]]
+            })
+
+        elif data == "countries":
+            send(chat_id, "🏳️ کشور موردنظر را انتخاب کن:",
+                 country_menu())
+
+        elif data.startswith("country:"):
+            code = data.split(":", 1)[1]
+            if code not in COUNTRIES:
+                return {"ok": True}
+
+            with sqlite3.connect(DB) as con:
+                existing = con.execute(
+                    "SELECT leader, country FROM players "
+                    "WHERE user_id=?", (user_id,)
+                ).fetchone()
+                taken = con.execute(
+                    "SELECT 1 FROM players WHERE country=?", (code,)
+                ).fetchone()
+
+            if existing:
+                show_menu(chat_id, user_id)
+            elif taken:
+                send(chat_id, "❌ این کشور قبلاً انتخاب شده است.",
+                     country_menu())
+            else:
+                with sqlite3.connect(DB) as con:
+                    con.execute(
+                        "INSERT OR REPLACE INTO pending "
+                        "(user_id, action, country) VALUES (?, ?, ?)",
+                        (user_id, "leader", code)
+                    )
+                send(chat_id,
+                     f"کشور {COUNTRIES[code][0]} انتخاب شد.\n"
+                     "حالا نام دلخواه رهبرت را بفرست.")
+
+        elif data == "menu":
+            show_menu(chat_id, user_id)
+
+        elif data == "statement":
+            with sqlite3.connect(DB) as con:
+                p = con.execute(
+                    "SELECT 1 FROM players WHERE user_id=?",
+                    (user_id,)
+                ).fetchone()
+
+                if p:
+                    con.execute(
+                        "INSERT OR REPLACE INTO pending "
+                        "(user_id, action, country) VALUES (?, ?, NULL)",
+                        (user_id, "statement")
+                    )
+                    send(chat_id, "متن بیانیه‌ات را بفرست.")
+                else:
+                    send(chat_id, "ابتدا کشور خود را انتخاب کن.")
+
+        else:
+            show_menu(chat_id, user_id)
+            send(chat_id,
+                 "این بخش هنوز در حال ساخت است.")
+
+    return {"ok": True}
+
+db_init()
+
+url = os.environ.get("RENDER_EXTERNAL_URL", "").rstrip("/")
+if url:
+    api("setWebhook", {
+        "url": f"{url}/webhook/{SECRET}",
+        "allowed_updates": ["message", "callback_query"]
+    })
